@@ -97,7 +97,9 @@ pub(crate) enum FormatEntry<Handle> {
     Marker,
 }
 
-pub(crate) enum InsertionPoint<Handle> {
+/// Where the tree builder inserts a node.
+#[derive(Clone)]
+pub enum InsertionPoint<Handle> {
     /// Insert as last child in this parent.
     LastChild(Handle),
     #[allow(dead_code)] // FIXME

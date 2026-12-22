@@ -39,6 +39,7 @@ use crate::{Attribute, LocalName, QualName, SmallCharSet};
 
 mod char_ref;
 mod interface;
+mod retained;
 pub mod states;
 
 /// The result of invoking the tokenizer once.

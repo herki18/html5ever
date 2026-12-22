@@ -4,6 +4,7 @@ members = [
     "web_atoms",
     "markup5ever",
     "html5ever",
+    "html5ever/macros",
     "rcdom",
     "xml5ever",
     "tendril",
@@ -25,6 +26,7 @@ web_atoms = { version = "0.3.0", path = "web_atoms" }
 markup5ever = { version = "0.40", path = "markup5ever" }
 xml5ever = { version = "0.40", path = "xml5ever" }
 html5ever = { version = "0.40", path = "html5ever" }
+html5ever_suspendable = { version = "0.40", path = "html5ever/macros" }
 
 # External dependencies
 encoding_rs = "0.8.12"
@@ -33,8 +35,11 @@ memchr = "2.8.0"
 new_debug_unreachable = "1.0.2"
 phf = "0.14"
 phf_codegen = "0.14"
+proc-macro2 = "1.0"
+quote = "1.0"
 string_cache = { version = "0.11.0", default-features = false }
 string_cache_codegen = "0.11.0"
+syn = { version = "2.0", features = ["full", "visit-mut"] }
 
 # Dev dependencies
 criterion = "0.8"

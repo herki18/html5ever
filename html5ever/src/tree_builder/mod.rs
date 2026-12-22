@@ -14,6 +14,7 @@ pub use crate::interface::{AppendNode, AppendText, Attribute, NodeOrText};
 pub use crate::interface::{LimitedQuirks, NoQuirks, Quirks, QuirksMode};
 pub use markup5ever::interface::tree_builder::create_element_with_flags;
 
+pub use self::types::InsertionPoint;
 use self::types::*;
 
 use crate::tendril::StrTendril;
@@ -32,6 +33,7 @@ use std::{fmt, slice};
 use crate::tokenizer::states::RawKind;
 use crate::tree_builder::tag_sets::*;
 use crate::util::str::to_escaped_string;
+use html5ever_suspendable::suspendable;
 use log::{debug, log_enabled, warn, Level};
 use markup5ever::{expanded_name, local_name, namespace_prefix, ns};
 
@@ -39,6 +41,7 @@ use markup5ever::{expanded_name, local_name, namespace_prefix, ns};
 mod tag_sets;
 
 mod data;
+mod retained;
 mod rules;
 mod types;
 
@@ -144,6 +147,7 @@ pub struct TreeBuilder<Handle, Sink> {
     // FIXME: Auto-generate the trace hooks like Servo does.
 }
 
+#[suspendable]
 impl<Handle, Sink> TreeBuilder<Handle, Sink>
 where
     Handle: Clone,
@@ -437,21 +441,23 @@ where
         }
 
         // Foster parenting
-        let open_elems = self.open_elems_with_limit();
-        let mut iter = open_elems.iter().rev().peekable();
-        while let Some(elem) = iter.next() {
-            if self.html_elem_named(elem, local_name!("template")) {
-                let contents = self.sink.get_template_contents(elem);
-                return InsertionPoint::LastChild(contents);
-            } else if self.html_elem_named(elem, local_name!("table")) {
-                return InsertionPoint::TableFosterParenting {
-                    element: elem.clone(),
-                    prev_element: (*iter.peek().unwrap()).clone(),
-                };
+        let template = 'template: {
+            let open_elems = self.open_elems_with_limit();
+            let mut iter = open_elems.iter().rev().peekable();
+            while let Some(elem) = iter.next() {
+                if self.html_elem_named(elem, local_name!("template")) {
+                    break 'template elem.clone();
+                } else if self.html_elem_named(elem, local_name!("table")) {
+                    return InsertionPoint::TableFosterParenting {
+                        element: elem.clone(),
+                        prev_element: (*iter.peek().unwrap()).clone(),
+                    };
+                }
             }
-        }
-        let html_elem = self.html_elem();
-        InsertionPoint::LastChild(html_elem.clone())
+            let html_elem = self.html_elem();
+            return InsertionPoint::LastChild(html_elem.clone());
+        };
+        InsertionPoint::LastChild(self.sink.get_template_contents(&template))
     }
 
     fn insert_at(&self, insertion_point: InsertionPoint<Handle>, child: NodeOrText<Handle>) {
@@ -470,6 +476,7 @@ where
     }
 }
 
+#[suspendable]
 impl<Handle, Sink> TokenSink for TreeBuilder<Handle, Sink>
 where
     Handle: Clone,
@@ -616,6 +623,7 @@ macro_rules! qualname {
 }
 
 #[doc(hidden)]
+#[suspendable]
 impl<Handle, Sink> TreeBuilder<Handle, Sink>
 where
     Handle: Clone,
@@ -671,7 +679,14 @@ where
     // The latter only takes effect after the current / next
     // `process_token` of a start tag returns!
     fn to_raw_text_mode(&self, k: RawKind) -> ProcessResult<Handle> {
-        self.orig_mode.set(Some(self.mode.get()));
+        // These modes return to the original insertion mode. Input that was parsed while
+        // the element was inserted can have switched to one of them.
+        if !matches!(
+            self.mode.get(),
+            InsertionMode::Text | InsertionMode::InTableText
+        ) {
+            self.orig_mode.set(Some(self.mode.get()));
+        }
         self.mode.set(InsertionMode::Text);
         ProcessResult::ToRawData(k)
     }
@@ -836,8 +851,8 @@ where
                 };
                 // FIXME: Is there a way to avoid cloning the attributes twice here (once on their
                 // own, once as part of t.clone() above)?
-                let new_element = create_element_with_flags(
-                    &self.sink,
+                let new_element = self.create_element_at(
+                    &InsertionPoint::LastChild(common_ancestor.clone()),
                     QualName::new(None, ns!(html), tag.name.clone()),
                     tag.attrs.clone(),
                     tag.had_duplicate_attributes,
@@ -870,8 +885,8 @@ where
             // 15.
             // FIXME: Is there a way to avoid cloning the attributes twice here (once on their own,
             // once as part of t.clone() above)?
-            let new_element = create_element_with_flags(
-                &self.sink,
+            let new_element = self.create_element_at(
+                &InsertionPoint::LastChild(furthest_block.clone()),
                 QualName::new(None, ns!(html), fmt_elem_tag.name.clone()),
                 fmt_elem_tag.attrs.clone(),
                 fmt_elem_tag.had_duplicate_attributes,
@@ -1032,11 +1047,11 @@ where
         loop {
             // Step 8. Create: Insert an HTML element for the token for which the element entry was created,
             // to obtain new element.
-            let tag = match self.active_formatting.borrow()[entry_index] {
-                FormatEntry::Element(_, ref t) => t.clone(),
-                FormatEntry::Marker => {
-                    panic!("Found marker during formatting element reconstruction")
-                },
+            let (entry, tag) = match self.active_formatting.borrow()[entry_index] {
+                FormatEntry::Element(ref h, ref t) => (h.clone(), t.clone()),
+                // Input that was parsed while the previous element was inserted opened an
+                // element with a marker.
+                FormatEntry::Marker => return,
             };
 
             // FIXME: Is there a way to avoid cloning the attributes twice here (once on their own,
@@ -1050,6 +1065,10 @@ where
             );
 
             // Step 9. Replace the entry for entry in the list with an entry for new element.
+            let Some(index) = self.formatting_index_after_operation(&entry, entry_index) else {
+                return;
+            };
+            entry_index = index;
             self.active_formatting.borrow_mut()[entry_index] =
                 FormatEntry::Element(new_element, tag);
 
@@ -1275,7 +1294,7 @@ where
     fn process_chars_in_table(&self, token: Token) -> ProcessResult<Handle> {
         declare_tag_set!(table_outer = "table" "tbody" "tfoot" "thead" "tr");
         if self.current_node_in(table_outer) {
-            assert!(self.pending_table_text.borrow().is_empty());
+            self.pending_table_text.borrow_mut().clear();
             self.orig_mode.set(Some(self.mode.get()));
             ProcessResult::Reprocess(InsertionMode::InTableText, token)
         } else {
@@ -1365,22 +1384,23 @@ where
     }
 
     fn append_comment_to_html(&self, text: StrTendril) -> ProcessResult<Handle> {
-        let open_elems = self.open_elems.borrow();
-        let target = html_elem(&open_elems);
+        let target = html_elem(&self.open_elems.borrow()).clone();
         let comment = self.sink.create_comment(text);
-        self.sink.append(target, AppendNode(comment));
+        self.sink.append(&target, AppendNode(comment));
         ProcessResult::Done
     }
 
     //§ creating-and-inserting-nodes
     fn create_root(&self, attrs: Vec<Attribute>) {
-        let elem = create_element(
-            &self.sink,
+        let insertion_point = InsertionPoint::LastChild(self.doc_handle.clone());
+        let elem = self.create_element_at(
+            &insertion_point,
             QualName::new(None, ns!(html), local_name!("html")),
             attrs,
+            false,
         );
+        self.insert_element_at(insertion_point, elem.clone());
         self.push(&elem);
-        self.sink.append(&self.doc_handle, AppendNode(elem));
         // FIXME: application cache selection algorithm
     }
 
@@ -1423,15 +1443,17 @@ where
 
         // By checking whether the form is associatable first, then creating the element
         // we can avoid cloning the attributes.
-        let elem = create_element_with_flags(&self.sink, qname, attrs, had_duplicate_attributes);
+        let elem = self.create_element_at(&insertion_point, qname, attrs, had_duplicate_attributes);
 
         if form_is_associatable {
-            let form = self.form_elem.borrow().as_ref().unwrap().clone();
-            self.sink
-                .associate_with_form(&elem, &form, (&node1, node2.as_ref()));
+            let form = self.form_elem.borrow().clone();
+            if let Some(form) = form {
+                self.sink
+                    .associate_with_form(&elem, &form, (&node1, node2.as_ref()));
+            }
         }
 
-        self.insert_at(insertion_point, AppendNode(elem.clone()));
+        self.insert_element_at(insertion_point, elem.clone());
 
         match push {
             PushFlag::Push => self.push(&elem),
@@ -1474,11 +1496,15 @@ where
     ) -> Handle {
         let adjusted_insertion_location = self.appropriate_place_for_insertion(None);
         let qname = QualName::new(None, ns, tag.name.clone());
-        let elem =
-            create_element_with_flags(&self.sink, qname, tag.attrs, tag.had_duplicate_attributes);
+        let elem = self.create_element_at(
+            &adjusted_insertion_location,
+            qname,
+            tag.attrs,
+            tag.had_duplicate_attributes,
+        );
 
         if !only_add_to_element_stack {
-            self.insert_at(adjusted_insertion_location, AppendNode(elem.clone()));
+            self.insert_element_at(adjusted_insertion_location, elem.clone());
         }
 
         self.push(&elem);

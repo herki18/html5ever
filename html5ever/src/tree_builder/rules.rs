@@ -15,11 +15,9 @@ use crate::tokenizer::states::{Rawtext, Rcdata, ScriptData};
 use crate::tokenizer::TagKind::{EndTag, StartTag};
 use crate::tree_builder::tag_sets::*;
 use crate::tree_builder::types::*;
-use crate::tree_builder::{
-    html_elem, ElemName, NodeOrText::AppendNode, StrTendril, Tag, TreeBuilder, TreeSink,
-};
+use crate::tree_builder::{html_elem, ElemName, StrTendril, Tag, TreeBuilder, TreeSink};
 use crate::QualName;
-use markup5ever::interface::tree_builder::create_element_with_flags;
+use html5ever_suspendable::suspendable;
 use markup5ever::{expanded_name, local_name, ns};
 use std::borrow::Cow::Borrowed;
 
@@ -84,6 +82,7 @@ macro_rules! tag {
 }
 
 #[doc(hidden)]
+#[suspendable]
 impl<Handle, Sink> TreeBuilder<Handle, Sink>
 where
     Handle: Clone,
@@ -232,8 +231,9 @@ where
                     },
 
                     Token::Tag(tag @ tag!(<script>)) => {
-                        let elem = create_element_with_flags(
-                            &self.sink,
+                        let insertion_point = self.appropriate_place_for_insertion(None);
+                        let elem = self.create_element_at(
+                            &insertion_point,
                             QualName::new(None, ns!(html), local_name!("script")),
                             tag.attrs,
                             tag.had_duplicate_attributes,
@@ -241,7 +241,7 @@ where
                         if self.is_fragment() {
                             self.sink.mark_script_already_started(&elem);
                         }
-                        self.insert_appropriately(AppendNode(elem.clone()), None);
+                        self.insert_element_at(insertion_point, elem.clone());
                         self.open_elems.borrow_mut().push(elem);
                         self.to_raw_text_mode(ScriptData)
                     },
@@ -286,7 +286,7 @@ where
                                 self.attach_declarative_shadow(&tag, &shadow_host, &template);
                             if !succeeded {
                                 // Step 8.1.1. Insert an element at the adjusted insertion location with template.
-                                self.insert_at(adjusted_insertion_location, AppendNode(template));
+                                self.insert_element_at(adjusted_insertion_location, template);
                             }
                         } else {
                             self.insert_element_for(tag);
@@ -428,9 +428,8 @@ where
                 Token::Tag(tag @ tag!(<html>)) => {
                     self.unexpected(&tag);
                     if !self.in_html_elem_named(local_name!("template")) {
-                        let open_elems = self.open_elems.borrow();
-                        let top = html_elem(&open_elems);
-                        self.sink.add_attrs_if_missing(top, tag.attrs);
+                        let top = html_elem(&self.open_elems.borrow()).clone();
+                        self.sink.add_attrs_if_missing(&top, tag.attrs);
                     }
                     ProcessResult::Done
                 },
@@ -873,9 +872,10 @@ where
                 },
 
                 Token::Tag(tag @ tag!(<textarea>)) => {
-                    self.ignore_lf.set(true);
                     self.frameset_ok.set(false);
-                    self.parse_raw_data(tag, Rcdata)
+                    let result = self.parse_raw_data(tag, Rcdata);
+                    self.ignore_lf.set(true);
+                    result
                 },
 
                 Token::Tag(tag @ tag!(<xmp>)) => {
@@ -1011,17 +1011,16 @@ where
                 Token::Eof => {
                     self.unexpected(&token);
                     if self.current_node_named(local_name!("script")) {
-                        let open_elems = self.open_elems.borrow();
-                        let current = current_node(&open_elems);
-                        self.sink.mark_script_already_started(current);
+                        let current = current_node(&self.open_elems.borrow()).clone();
+                        self.sink.mark_script_already_started(&current);
                     }
                     self.pop();
-                    ProcessResult::Reprocess(self.orig_mode.take().unwrap(), token)
+                    ProcessResult::Reprocess(self.orig_mode.get().unwrap(), token)
                 },
 
                 Token::Tag(tag @ tag!(</>)) => {
                     let node = self.pop();
-                    self.mode.set(self.orig_mode.take().unwrap());
+                    self.mode.set(self.orig_mode.get().unwrap());
                     if tag.name == local_name!("script") {
                         return ProcessResult::Script(node);
                     }
@@ -1165,7 +1164,7 @@ where
                         }
                     }
 
-                    ProcessResult::Reprocess(self.orig_mode.take().unwrap(), token)
+                    ProcessResult::Reprocess(self.orig_mode.get().unwrap(), token)
                 },
             },
 

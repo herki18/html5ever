@@ -96,6 +96,16 @@ pub fn create_element_with_flags<Sink>(
 where
     Sink: TreeSink,
 {
+    let flags = element_flags(&name, &attrs, had_duplicate_attributes);
+    sink.create_element(name, attrs, flags)
+}
+
+/// The flags for an element with the given name and attributes.
+pub fn element_flags(
+    name: &QualName,
+    attrs: &[Attribute],
+    had_duplicate_attributes: bool,
+) -> ElementFlags {
     let mut flags = ElementFlags::default();
     match name.expanded() {
         expanded_name!(html "template") => flags.template = true,
@@ -109,7 +119,7 @@ where
         _ => {},
     }
     flags.had_duplicate_attributes = had_duplicate_attributes;
-    sink.create_element(name, attrs, flags)
+    flags
 }
 
 /// An abstraction over any type that can represent an element's local name and namespace.

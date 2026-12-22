@@ -24,9 +24,11 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{parse_document, parse_fragment, ParseOpts};
 use html5ever::{LocalName, QualName};
 use rcdom::{Handle, NodeData, RcDom};
+use util::retained::Parser;
 use util::runner::{run_all, Test};
 
 mod util {
+    pub mod retained;
     pub mod runner;
 }
 
@@ -234,8 +236,66 @@ fn make_test_desc_with_scripting_flag(
             if result != expected {
                 panic!("\ninput: {data}\ngot:\n{result}\nexpected:\n{expected}\n");
             }
+
+            for mode in [Retained::Whole, Retained::Characters, Retained::Reentrant] {
+                let result = parse_retained(&data, scripting_enabled, context.as_ref(), mode);
+                if result.trim_end_matches('\n') != expected {
+                    panic!("\n{mode:?}\ninput: {data}\ngot:\n{result}\nexpected:\n{expected}\n");
+                }
+            }
         }),
     }
+}
+
+/// How to parse with the retained driver.
+#[derive(Clone, Copy, Debug)]
+enum Retained {
+    /// All input in one drive.
+    Whole,
+    /// A drive for each character.
+    Characters,
+    /// Like `Whole`, but another drive runs after every operation.
+    Reentrant,
+}
+
+fn parse_retained(
+    data: &str,
+    scripting_enabled: bool,
+    context: Option<&QualName>,
+    mode: Retained,
+) -> String {
+    let mut opts: ParseOpts = Default::default();
+    opts.tree_builder.scripting_enabled = scripting_enabled;
+    let mut parser = match context {
+        None => Parser::document(opts),
+        Some(context) => Parser::fragment(context.clone(), vec![], opts),
+    };
+    match mode {
+        Retained::Whole | Retained::Reentrant => parser.session.append_input(data.into()),
+        Retained::Characters => {
+            for c in data.chars() {
+                parser.session.append_input(StrTendril::from_char(c));
+                assert!(!parser.drive(None, &mut |_, _| ()));
+            }
+        },
+    }
+    parser.session.request_eof();
+    let completed = parser.drive(None, &mut |parser, _| {
+        if let Retained::Reentrant = mode {
+            let point = parser.session.insertion_point();
+            let limit = parser.session.insert(point, "".into()).unwrap();
+            parser.drive(Some(limit), &mut |_, _| panic!("no input to parse"));
+            parser.session.release_boundary(limit);
+            parser.session.release_boundary(point);
+        }
+    });
+    assert!(completed);
+
+    let mut result = String::new();
+    for child in parser.root.children.borrow().iter() {
+        serialize(&mut result, 1, child.clone());
+    }
+    result
 }
 
 fn context_name(context: &str) -> QualName {

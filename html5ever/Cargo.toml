@@ -17,6 +17,7 @@ trace_tokenizer = []
 serde = ["markup5ever/serde"]
 
 [dependencies]
+html5ever_suspendable = { workspace = true }
 markup5ever = { workspace = true }
 memchr = { workspace = true }
 log = { workspace = true }
