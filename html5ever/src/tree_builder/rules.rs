@@ -1659,7 +1659,16 @@ where
 
             Token::Tag(tag @ tag!(<>)) => self.foreign_start_tag(tag),
 
-            // FIXME(#118): </script> in SVG
+            Token::Tag(tag!(</script>))
+                if self
+                    .sink
+                    .elem_name(current_node(&self.open_elems.borrow()))
+                    .expanded()
+                    == expanded_name!(svg "script") =>
+            {
+                ProcessResult::Script(self.pop())
+            },
+
             Token::Tag(tag @ tag!(</>)) => {
                 let mut first = true;
                 let mut stack_idx = self.open_elems.borrow().len() - 1;

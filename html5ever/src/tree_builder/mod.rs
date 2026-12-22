@@ -1881,14 +1881,17 @@ where
         }
         self.adjust_foreign_attributes(&mut tag);
         if tag.self_closing {
-            // FIXME(#118): <script /> in SVG
-            self.insert_element(
+            let is_svg_script = current_ns == ns!(svg) && tag.name == local_name!("script");
+            let node = self.insert_element(
                 PushFlag::NoPush,
                 current_ns,
                 tag.name,
                 tag.attrs,
                 tag.had_duplicate_attributes,
             );
+            if is_svg_script {
+                return ProcessResult::Script(node);
+            }
             ProcessResult::DoneAckSelfClosing
         } else {
             self.insert_element(

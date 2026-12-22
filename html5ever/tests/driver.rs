@@ -2,7 +2,7 @@ use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode};
 use html5ever::tendril::TendrilSink;
 use html5ever::{
     driver, expanded_name, local_name, ns, tree_builder::TreeSink, Attribute, ExpandedName,
-    ParseOpts, QualName,
+    ParseOpts, QualName, TokenizerResult,
 };
 use markup5ever::tendril::StrTendril;
 use std::borrow::Cow;
@@ -108,4 +108,68 @@ fn test_driver_interrupted_by_non_script() {
     let mut parser = driver::parse_document(Sink::default(), ParseOpts::default());
     parser.process(test_case.into());
     parser.finish();
+}
+
+/// Feed `html` and return the names of the scripts that interrupted the tokenizer.
+fn interrupting_scripts(html: &str) -> Vec<&'static QualName> {
+    let parser = driver::parse_document(Sink::default(), ParseOpts::default());
+    parser.input_buffer.push_back(html.into());
+    let mut scripts = vec![];
+    while let TokenizerResult::Script(node) = parser.tokenizer.feed(&parser.input_buffer) {
+        scripts.push(parser.tokenizer.sink.sink.names.borrow()[&node]);
+    }
+    scripts
+}
+
+#[test]
+fn svg_script_end_tag_interrupts_before_the_following_input() {
+    let parser = driver::parse_document(Sink::default(), ParseOpts::default());
+    parser
+        .input_buffer
+        .push_back("<svg><g><script>one()".into());
+    assert!(matches!(
+        parser.tokenizer.feed(&parser.input_buffer),
+        TokenizerResult::Done
+    ));
+    parser
+        .input_buffer
+        .push_back("</script><circle/></g></svg>".into());
+    let TokenizerResult::Script(node) = parser.tokenizer.feed(&parser.input_buffer) else {
+        panic!("the end tag of an SVG script must interrupt the tokenizer");
+    };
+    assert_eq!(
+        parser.tokenizer.sink.sink.elem_name(&node),
+        expanded_name!(svg "script")
+    );
+    assert!(!parser.input_buffer.is_empty());
+}
+
+#[test]
+fn only_svg_scripts_in_foreign_content_interrupt() {
+    for (html, count) in [
+        ("<svg><script href='a.js'/><circle/>", 1),
+        ("<svg><script></script><script/><script></script>", 3),
+        ("<math><script>x</script><script/></math>", 0),
+        // `</script>` when the current node is not the script.
+        ("<svg><script><g></script>", 0),
+    ] {
+        let scripts = interrupting_scripts(html);
+        assert_eq!(scripts.len(), count, "{html}");
+        assert!(scripts
+            .iter()
+            .all(|name| name.expanded() == expanded_name!(svg "script")));
+    }
+}
+
+/// The nesting limit does not change which element the end tag closes.
+#[test]
+fn svg_script_beyond_the_nesting_limit() {
+    for (depth, inner, count) in [(507, "", 1), (508, "<g>", 0), (600, "", 1)] {
+        let html = format!("<svg>{}<script>{inner}</script>", "<g>".repeat(depth));
+        let scripts = interrupting_scripts(&html);
+        assert_eq!(scripts.len(), count, "{depth} {inner}");
+        assert!(scripts
+            .iter()
+            .all(|name| name.expanded() == expanded_name!(svg "script")));
+    }
 }
