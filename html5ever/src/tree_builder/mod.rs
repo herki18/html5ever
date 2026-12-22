@@ -779,7 +779,7 @@ where
 
             let Some((furthest_block_index, furthest_block)) = maybe_furthest_block else {
                 // 10.
-                self.open_elems.borrow_mut().truncate(fmt_elem_stack_index);
+                self.truncate_stack(fmt_elem_stack_index);
                 self.active_formatting.borrow_mut().remove(fmt_elem_index);
                 return;
             };
@@ -815,12 +815,14 @@ where
                     self.position_in_active_formatting(&node)
                         .map(|position| self.active_formatting.borrow_mut().remove(position));
                     self.open_elems.borrow_mut().remove(node_index);
+                    self.sink.pop(&node);
                     continue;
                 }
 
                 let Some(node_formatting_index) = self.position_in_active_formatting(&node) else {
                     // 13.6.
                     self.open_elems.borrow_mut().remove(node_index);
+                    self.sink.pop(&node);
                     continue;
                 };
 
@@ -843,6 +845,7 @@ where
                 self.open_elems.borrow_mut()[node_index] = new_element.clone();
                 self.active_formatting.borrow_mut()[node_formatting_index] =
                     FormatEntry::Element(new_element.clone(), tag);
+                self.sink.pop(&node);
                 node = new_element;
 
                 // 13.8.
@@ -933,6 +936,13 @@ where
 
         self.sink.pop(&elem);
         elem
+    }
+
+    /// Pop elements until the stack has at most `len` left.
+    fn truncate_stack(&self, len: usize) {
+        while self.open_elems.borrow().len() > len {
+            self.pop();
+        }
     }
 
     /// Several algorithms implemented in this parser have quadratic complexity,
@@ -1185,7 +1195,7 @@ where
         TagSet: Fn(ExpandedName) -> bool,
     {
         while !self.current_node_in(&tag_set) {
-            self.open_elems.borrow_mut().pop();
+            self.pop();
         }
     }
 
@@ -1198,9 +1208,11 @@ where
         let mut n = 0;
         loop {
             n += 1;
-            match self.open_elems.borrow_mut().pop() {
+            let popped = self.open_elems.borrow_mut().pop();
+            match popped {
                 None => break,
                 Some(elem) => {
+                    self.sink.pop(&elem);
                     if pred(self.sink.elem_name(&elem).expanded()) {
                         break;
                     }
@@ -1600,7 +1612,7 @@ where
             // mis-nested tags
             self.unexpected(&tag);
         }
-        self.open_elems.borrow_mut().truncate(match_idx);
+        self.truncate_stack(match_idx);
     }
 
     fn handle_misnested_a_tags(&self, tag: &Tag) {

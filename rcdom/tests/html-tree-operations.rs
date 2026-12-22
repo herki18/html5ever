@@ -23,6 +23,8 @@ struct RecordingDom {
     dom: RcDom,
     /// Elements passed to `attach_declarative_shadow`: the host and the template.
     attached: RefCell<Vec<(Handle, Handle)>>,
+    /// Elements popped off the stack of open elements.
+    popped: RefCell<Vec<Handle>>,
 }
 
 impl TreeSink for RecordingDom {
@@ -44,6 +46,10 @@ impl TreeSink for RecordingDom {
             .borrow_mut()
             .push((location.clone(), template.clone()));
         true
+    }
+
+    fn pop(&self, node: &Handle) {
+        self.popped.borrow_mut().push(node.clone());
     }
 
     fn parse_error(&self, msg: Cow<'static, str>) {
@@ -132,5 +138,65 @@ fn shadowrootmode_is_ascii_case_insensitive() {
             assert_eq!(name(&attached[0].0), "div");
             assert_eq!(name(&attached[0].1), "template");
         }
+    }
+}
+
+/// The elements popped while parsing `html`, without `html`, `head` and `body`.
+fn popped(html: &str) -> Vec<String> {
+    let sink = parse(html);
+    let popped = sink.popped.borrow();
+    popped
+        .iter()
+        .map(|node| name(node).to_owned())
+        .filter(|name| !matches!(&**name, "html" | "head" | "body"))
+        .collect()
+}
+
+#[test]
+fn every_element_that_leaves_the_stack_is_popped() {
+    // An end tag that closes other elements.
+    assert_eq!(popped("<div><span><u></div>"), ["u", "span", "div"]);
+    // Implied by a start tag.
+    assert_eq!(popped("<p><custom><p>"), ["custom", "p", "p"]);
+    // "Clear the stack back to a table context".
+    assert_eq!(
+        popped("<table><tr><td>x</td><tbody></table>"),
+        ["td", "tr", "tbody", "tbody", "table"]
+    );
+    // Foreign content.
+    assert_eq!(popped("<svg><g><path></g></svg>"), ["path", "g", "svg"]);
+    // A frameset replaces the body.
+    assert_eq!(
+        popped("<div><p></p></div><frameset></frameset>"),
+        ["p", "div", "frameset"]
+    );
+    // The adoption agency without a furthest block.
+    assert_eq!(popped("<b><u></b>"), ["u", "b"]);
+    // The adoption agency with a node that is not a formatting element (13.6).
+    // The clone of `b` is the current node at the end.
+    assert_eq!(popped("<b><custom><div></b>"), ["custom", "b", "b", "div"]);
+}
+
+/// The adoption agency replaces an element on the stack by its clone (13.7).
+#[test]
+fn element_replaced_by_its_clone_is_popped() {
+    assert_eq!(popped("<a><b><div></a>"), ["b", "a", "a", "div", "b"]);
+}
+
+#[test]
+fn elements_are_popped_once() {
+    let sink = parse(
+        "<table><b><tr><td><select><option>a<option>b</table>\
+         <a><div><a></div><p><b><i><u><s><div></b></p><template><td></template>",
+    );
+    let popped = sink.popped.borrow();
+    for (index, node) in popped.iter().enumerate() {
+        assert!(
+            popped[..index]
+                .iter()
+                .all(|other| !sink.same_node(node, other)),
+            "{} was popped twice",
+            name(node)
+        );
     }
 }
