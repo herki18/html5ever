@@ -272,6 +272,11 @@ impl CharRefTokenizer {
                     // We have a full match, but there might be a longer one to come.
                     self.name_match = Some(m);
                     self.name_len = self.name_buf().len();
+                    // No longer name starts with one that ends in a semicolon, so
+                    // there is no need to wait for the next character.
+                    if c == ';' {
+                        return self.finish_named(tokenizer, input, None);
+                    }
                 }
                 // Otherwise we just have a prefix match.
                 Status::Progress

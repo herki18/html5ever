@@ -3292,6 +3292,25 @@ mod test {
     }
 
     #[test]
+    fn named_reference_is_emitted_at_its_semicolon() {
+        let sink = LinesMatch::new();
+        let tok = Tokenizer::new(sink, TokenizerOpts::default());
+        let buffer = BufferQueue::default();
+        for (chunk, text) in [
+            ("&am", ""),
+            ("p;", "&"),
+            ("&NotEqualTilde;", "&\u{2242}\u{338}"),
+            // Without the semicolon this could still become `&notin;`.
+            ("&not", "&\u{2242}\u{338}"),
+            ("in;", "&\u{2242}\u{338}\u{2209}"),
+        ] {
+            buffer.push_back(StrTendril::from(chunk));
+            let _ = tok.feed(&buffer);
+            assert_eq!(&**tok.sink.current_str.borrow(), text, "after {chunk:?}");
+        }
+    }
+
+    #[test]
     fn discard_bom_only_once_across_feeds() {
         let run = |chunks: Vec<&str>| -> Vec<Token> {
             let opts = TokenizerOpts {
