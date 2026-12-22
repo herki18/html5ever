@@ -48,6 +48,24 @@ where
     ) -> Option<usize> {
         Some(index)
     }
+
+    /// Like [`Self::formatting_index_after_operation`], for the stack of open elements.
+    pub(super) fn stack_index_after_operation(
+        &self,
+        _element: &Handle,
+        index: usize,
+    ) -> Option<usize> {
+        Some(index)
+    }
+
+    /// Can the adoption agency algorithm go on after an operation?
+    pub(super) fn can_continue_adoption(
+        &self,
+        _formatting_element: &Handle,
+        _furthest_block: &Handle,
+    ) -> bool {
+        true
+    }
 }
 
 /// With the retained driver.
@@ -130,5 +148,38 @@ impl<H: Clone + Eq + Hash> TreeBuilder<Node<H>, Requests<H>> {
         _index: usize,
     ) -> Option<usize> {
         self.position_in_active_formatting(element)
+    }
+
+    /// Like [`Self::formatting_index_after_operation`], for the stack of open elements.
+    pub(super) fn stack_index_after_operation(
+        &self,
+        element: &Node<H>,
+        _index: usize,
+    ) -> Option<usize> {
+        self.open_elems_with_limit()
+            .iter()
+            .position(|open| self.sink.same_node(open, element))
+    }
+
+    /// Can the adoption agency algorithm go on after an operation?
+    ///
+    /// It moves nodes between the formatting element and the furthest block. Another
+    /// drive that ran in the meantime can have closed one of them. The specification
+    /// does not say what happens then (<https://github.com/whatwg/html/issues/12327>).
+    /// The algorithm stops: what it did so far and what the other drive did stays, and
+    /// the parser goes on with the next token.
+    pub(super) fn can_continue_adoption(
+        &self,
+        formatting_element: &Node<H>,
+        furthest_block: &Node<H>,
+    ) -> bool {
+        self.stack_index_after_operation(formatting_element, 0)
+            .is_some()
+            && self
+                .stack_index_after_operation(furthest_block, 0)
+                .is_some()
+            && self
+                .position_in_active_formatting(formatting_element)
+                .is_some()
     }
 }

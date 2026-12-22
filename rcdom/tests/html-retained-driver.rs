@@ -998,3 +998,252 @@ fn foreign_script_names_are_expanded() {
     };
     assert_eq!(name.expanded(), expanded_name!(svg "script"));
 }
+
+/// Parse `input`, and write `written` after the `nth` operation (from 1) with reactions
+/// that follows the last end tag of `input`. Returns `None` if there are fewer.
+fn write_after_operation(input: &str, nth: usize, written: &str) -> Option<Parser> {
+    let (before, last) = input.split_at(input.rfind("</").unwrap());
+    let mut parser = Parser::document(ParseOpts::default());
+    feed(&mut parser, before);
+    parser.session.append_input(last.into());
+    let mut count = 0;
+    parser.drive(None, &mut |parser, has_reactions| {
+        count += usize::from(has_reactions);
+        if has_reactions && count == nth {
+            write(parser, written);
+        }
+    });
+    (count >= nth).then_some(parser)
+}
+
+/// Call `check` for every operation of the adoption agency for `input`, with the
+/// result of writing `written` after that operation.
+fn write_after_each_operation(input: &str, written: &str, check: impl Fn(usize, &mut Parser)) {
+    let mut nth = 1;
+    while let Some(mut parser) = write_after_operation(input, nth, written) {
+        check(nth, &mut parser);
+        nth += 1;
+    }
+    assert!(nth > 5, "only {nth} operations for {input}");
+}
+
+const MISNESTED: [&str; 4] = [
+    // The furthest block is a child of the formatting element.
+    "<section><b><div>x</b>",
+    // Formatting elements between them, which are cloned.
+    "<section><b><i><u><div>x</b>",
+    // Elements between them that are removed from the stack.
+    "<section><b><x-a><x-b><div>x</b>",
+    "<section><b><i><i class=a><i class=b><i class=c><i class=d><div>x</b>",
+];
+
+#[test]
+fn adoption_agency_stops_when_its_elements_are_closed() {
+    // `</div>` closes the furthest block. `</section>` closes the formatting element too.
+    for input in MISNESTED {
+        for written in ["</div>", "</section>", "</b></div>", "</div></b><b><div>"] {
+            write_after_each_operation(input, written, |nth, parser| {
+                // The parser goes on, although the current node can be an element that
+                // the algorithm created but did not insert.
+                let mut creations = creations(parser, "<x-tail></x-tail>").into_iter();
+                assert!(
+                    creations.any(|(tag, ..)| tag == "x-tail"),
+                    "{input} with {written} after {nth}"
+                );
+                finish(parser);
+            });
+        }
+    }
+}
+
+#[test]
+fn adoption_agency_continues_when_its_elements_stay_open() {
+    // A complete element and a comment do not change the stack.
+    for input in MISNESTED {
+        let mut parser = Parser::document(ParseOpts::default());
+        feed(&mut parser, input);
+        feed(&mut parser, "tail");
+        let expected = body(&parser);
+        write_after_each_operation(input, "<!--w-->", |nth, parser| {
+            feed(parser, "tail");
+            let body = body(parser);
+            assert!(body.contains("<!--w-->"), "{body}");
+            assert_eq!(
+                body.replace("<!--w-->", ""),
+                expected,
+                "{input} after {nth}"
+            );
+        });
+    }
+}
+
+/// Elements that are opened by a write stay on the stack, on top of the furthest block.
+/// Their clones and positions must not be mixed up with those of the algorithm.
+#[test]
+fn adoption_agency_finds_its_elements_after_the_stack_changed() {
+    for input in MISNESTED {
+        write_after_each_operation(input, "<x-w>", |nth, parser| {
+            feed(parser, "tail</x-w></div>end");
+            finish(parser);
+            let body = body(parser);
+            let context = format!("{input} after {nth}: {body}");
+            assert_eq!(body.matches("<x-w>").count(), 1, "{context}");
+            assert_eq!(body.matches("tail").count(), 1, "{context}");
+            assert_eq!(body.matches("end").count(), 1, "{context}");
+            // The formatting element was closed.
+            let (_, end) = body.split_once("end").unwrap();
+            assert!(!end.contains("</b>"), "{context}");
+        });
+    }
+}
+
+/// A small deterministic random number generator (xorshift).
+struct Random(u32);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 as usize % limit
+    }
+
+    fn markup(&mut self, pieces: usize) -> String {
+        const PIECES: &[&str] = &[
+            "<b>",
+            "</b>",
+            "<i>",
+            "</i>",
+            "<a>",
+            "</a>",
+            "<nobr>",
+            "<div>",
+            "</div>",
+            "<p>",
+            "</p>",
+            "<ul>",
+            "<li>",
+            "</ul>",
+            "<table>",
+            "</table>",
+            "<tbody>",
+            "<tr>",
+            "</tr>",
+            "<td>",
+            "</td>",
+            "<caption>",
+            "<col>",
+            "<select>",
+            "<option>",
+            "</option>",
+            "</select>",
+            "<input>",
+            "<form>",
+            "</form>",
+            "<button>",
+            "</button>",
+            "<h1>",
+            "</h2>",
+            "<template>",
+            "</template>",
+            "<template shadowrootmode=open>",
+            "<svg>",
+            "</svg>",
+            "<g>",
+            "</g>",
+            "<foreignObject>",
+            "<math>",
+            "<mi>",
+            "</math>",
+            "<script/>",
+            "<script>",
+            "</script>",
+            "<title>",
+            "</title>",
+            "<textarea>",
+            "</textarea>",
+            "<frameset>",
+            "</frameset>",
+            "<head>",
+            "</head>",
+            "<body>",
+            "</body>",
+            "<html lang=x>",
+            "</html>",
+            "<br>",
+            "</br>",
+            "<!--c-->",
+            "<!-",
+            "<",
+            "&amp;",
+            "&no",
+            "&NotEqualTilde;",
+            "x",
+            " ",
+            "\r",
+            "\n",
+            "\0",
+            "<applet>",
+            "</applet>",
+            "<ruby>",
+            "<rt>",
+            "<i title='",
+        ];
+        (0..pieces)
+            .map(|_| PIECES[self.below(PIECES.len())])
+            .collect()
+    }
+}
+
+fn drive_with_random_writes(
+    parser: &mut Parser,
+    limit: Option<InputBoundary>,
+    depth: usize,
+    random: &mut Random,
+) {
+    parser.drive(limit, &mut |parser, has_reactions| {
+        if !has_reactions || depth == 0 || random.below(4) != 0 {
+            return;
+        }
+        let point = parser.session.insertion_point();
+        let markup = random.markup(4);
+        let limit = parser.session.insert(point, markup.into()).unwrap();
+        drive_with_random_writes(parser, Some(limit), depth - 1, random);
+        parser.session.release_boundary(limit);
+        parser.session.release_boundary(point);
+    });
+}
+
+/// Reactions can write anything. The result is often not specified, but the parser has to reach the end of the document.
+#[test]
+fn random_writes_in_reactions() {
+    let mut failures = vec![];
+    for seed in 1..=3000 {
+        let mut random = Random(u32::wrapping_mul(seed, 2_654_435_769));
+        let input = random.markup(12);
+        let result = std::panic::catch_unwind(|| {
+            let mut random = Random(u32::wrapping_mul(seed, 2_654_435_769));
+            let mut opts = ParseOpts::default();
+            opts.tree_builder.scripting_enabled = random.below(2) == 0;
+            let mut parser = if seed % 4 == 0 {
+                let tag = ["div", "select", "template", "table", "tr"][random.below(5)];
+                Parser::fragment(QualName::new(None, ns!(html), tag.into()), vec![], opts)
+            } else {
+                Parser::document(opts)
+            };
+            parser.session.append_input(input.clone().into());
+            parser.session.request_eof();
+            drive_with_random_writes(&mut parser, None, 2, &mut random);
+            assert!(parser.session.is_complete());
+            html(&parser.root);
+        });
+        if result.is_err() {
+            failures.push((seed, input));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures: {failures:#?}",
+        failures.len()
+    );
+}

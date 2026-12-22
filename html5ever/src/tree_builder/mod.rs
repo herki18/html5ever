@@ -857,6 +857,16 @@ where
                     tag.attrs.clone(),
                     tag.had_duplicate_attributes,
                 );
+                if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                    return;
+                }
+                let (Some(index), Some(node_formatting_index)) = (
+                    self.stack_index_after_operation(&node, node_index),
+                    self.formatting_index_after_operation(&node, node_formatting_index),
+                ) else {
+                    return;
+                };
+                node_index = index;
                 self.open_elems.borrow_mut()[node_index] = new_element.clone();
                 self.active_formatting.borrow_mut()[node_formatting_index] =
                     FormatEntry::Element(new_element.clone(), tag);
@@ -870,7 +880,17 @@ where
 
                 // 13.9.
                 self.sink.remove_from_parent(&last_node);
+                if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                    return;
+                }
                 self.sink.append(&node, AppendNode(last_node.clone()));
+                if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                    return;
+                }
+                let Some(index) = self.stack_index_after_operation(&node, node_index) else {
+                    return;
+                };
+                node_index = index;
 
                 // 13.10.
                 last_node = node.clone();
@@ -880,7 +900,13 @@ where
 
             // 14.
             self.sink.remove_from_parent(&last_node);
+            if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                return;
+            }
             self.insert_appropriately(AppendNode(last_node.clone()), Some(common_ancestor));
+            if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                return;
+            }
 
             // 15.
             // FIXME: Is there a way to avoid cloning the attributes twice here (once on their own,
@@ -891,14 +917,23 @@ where
                 fmt_elem_tag.attrs.clone(),
                 fmt_elem_tag.had_duplicate_attributes,
             );
+            if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                return;
+            }
             let new_entry = FormatEntry::Element(new_element.clone(), fmt_elem_tag);
 
             // 16.
             self.sink.reparent_children(&furthest_block, &new_element);
+            if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                return;
+            }
 
             // 17.
             self.sink
                 .append(&furthest_block, AppendNode(new_element.clone()));
+            if !self.can_continue_adoption(&fmt_elem, &furthest_block) {
+                return;
+            }
 
             // 18.
             // FIXME: We could probably get rid of the position_in_active_formatting() calls here
@@ -911,11 +946,12 @@ where
                     self.active_formatting.borrow_mut()[index] = new_entry;
                 },
                 Bookmark::InsertAfter(previous) => {
-                    let index = self
-                        .position_in_active_formatting(&previous)
-                        .expect("bookmark not found in active formatting elements")
-                        + 1;
-                    self.active_formatting.borrow_mut().insert(index, new_entry);
+                    let Some(index) = self.position_in_active_formatting(&previous) else {
+                        return;
+                    };
+                    self.active_formatting
+                        .borrow_mut()
+                        .insert(index + 1, new_entry);
                     let old_index = self
                         .position_in_active_formatting(&fmt_elem)
                         .expect("formatting element not found in active formatting elements");
