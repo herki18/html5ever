@@ -5,13 +5,14 @@ use html5ever::ExpandedName;
 use html5ever::QualName;
 use markup5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use markup5ever::{local_name, ns, Attribute};
-use markup5ever_rcdom::{Handle, RcDom};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
 pub struct LineCountingDOM {
     pub line_vec: RefCell<Vec<(QualName, u64)>>,
     pub current_line: Cell<u64>,
+    pub started_scripts: RefCell<Vec<Handle>>,
     pub rcdom: RcDom,
 }
 
@@ -105,6 +106,7 @@ impl TreeSink for LineCountingDOM {
     }
 
     fn mark_script_already_started(&self, target: &Handle) {
+        self.started_scripts.borrow_mut().push(target.clone());
         self.rcdom.mark_script_already_started(target);
     }
 
@@ -119,6 +121,7 @@ fn check_four_lines() {
     let sink = LineCountingDOM {
         line_vec: RefCell::new(vec![]),
         current_line: Cell::new(1),
+        started_scripts: RefCell::new(vec![]),
         rcdom: RcDom::default(),
     };
     let mut result_tok = driver::parse_document(sink, Default::default());
@@ -138,4 +141,24 @@ fn check_four_lines() {
     ];
     // Assertion
     assert_eq!(*actual.line_vec.borrow(), expected);
+}
+
+#[test]
+fn unclosed_script_past_nesting_limit() {
+    for depth in [1, 509, 510, 511, 600] {
+        let sink = LineCountingDOM {
+            line_vec: RefCell::new(vec![]),
+            current_line: Cell::new(1),
+            started_scripts: RefCell::new(vec![]),
+            rcdom: RcDom::default(),
+        };
+        let dom = driver::parse_document(sink, Default::default())
+            .one("<div>".repeat(depth) + "<script>a");
+        let [script] = &dom.started_scripts.borrow()[..] else {
+            panic!("the script is not marked as already started, {depth}");
+        };
+        let children = script.children.borrow();
+        assert!(matches!(&children[..], [text]
+            if matches!(&text.data, NodeData::Text { contents } if &**contents.borrow() == "a")));
+    }
 }

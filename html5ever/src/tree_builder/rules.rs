@@ -1010,8 +1010,8 @@ where
 
                 Token::Eof => {
                     self.unexpected(&token);
-                    if self.current_node_named(local_name!("script")) {
-                        let current = current_node(&self.open_elems.borrow()).clone();
+                    let current = current_node(&self.open_elems.borrow()).clone();
+                    if self.html_elem_named(&current, local_name!("script")) {
                         self.sink.mark_script_already_started(&current);
                     }
                     self.pop();

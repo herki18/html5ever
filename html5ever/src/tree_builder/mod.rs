@@ -1403,8 +1403,23 @@ where
     }
 
     fn append_text(&self, text: StrTendril) -> ProcessResult<Handle> {
-        self.insert_appropriately(AppendText(text), None);
+        self.insert_appropriately(AppendText(text), self.text_target_past_limit());
         ProcessResult::Done
+    }
+
+    /// The nesting limit makes an element a child of the last element below the limit.
+    /// The text of a `<script>`, `<style>`, `<textarea>` or `<title>` and the text in a
+    /// `<template>` still belong into that element, like in Gecko and Blink. Next to it,
+    /// they would show up on the page.
+    fn text_target_past_limit(&self) -> Option<Handle> {
+        let open_elems = self.open_elems.borrow();
+        if open_elems.len() <= NESTING_LIMIT {
+            return None;
+        }
+        let current = open_elems.last()?;
+        let keeps_text = self.mode.get() == InsertionMode::Text
+            || self.html_elem_named(current, local_name!("template"));
+        keeps_text.then(|| current.clone())
     }
 
     fn append_comment(&self, text: StrTendril) -> ProcessResult<Handle> {
