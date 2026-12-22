@@ -23,6 +23,10 @@ struct RecordingDom {
     dom: RcDom,
     /// Elements passed to `attach_declarative_shadow`: the host and the template.
     attached: RefCell<Vec<(Handle, Handle)>>,
+    /// Refuse to attach shadow roots.
+    refuse_shadow_roots: bool,
+    /// Every element created.
+    created: RefCell<Vec<Handle>>,
     /// Elements popped off the stack of open elements.
     popped: RefCell<Vec<Handle>>,
 }
@@ -45,7 +49,7 @@ impl TreeSink for RecordingDom {
         self.attached
             .borrow_mut()
             .push((location.clone(), template.clone()));
-        true
+        !self.refuse_shadow_roots
     }
 
     fn pop(&self, node: &Handle) {
@@ -71,7 +75,9 @@ impl TreeSink for RecordingDom {
         self.dom.elem_name(target)
     }
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
-        self.dom.create_element(name, attrs, flags)
+        let element = self.dom.create_element(name, attrs, flags);
+        self.created.borrow_mut().push(element.clone());
+        element
     }
     fn create_comment(&self, text: StrTendril) -> Handle {
         self.dom.create_comment(text)
@@ -199,4 +205,26 @@ fn elements_are_popped_once() {
             name(node)
         );
     }
+}
+
+#[test]
+fn refused_shadow_root_inserts_the_template_it_was_offered() {
+    let sink = RecordingDom {
+        refuse_shadow_roots: true,
+        ..Default::default()
+    };
+    let sink = parse_document(sink, ParseOpts::default())
+        .one("<div><template shadowrootmode=open id=x><b></b></template><i></i></div>");
+    let attached = sink.attached.borrow();
+    let (host, template) = &attached[0];
+    let created = sink.created.borrow();
+    let templates = created.iter().filter(|node| name(node) == "template");
+    assert_eq!(templates.count(), 1);
+
+    let children = host.children.borrow();
+    assert_eq!(children.len(), 2);
+    assert!(sink.same_node(&children[0], template));
+    assert_eq!(name(&children[1]), "i");
+    let contents = sink.get_template_contents(template);
+    assert_eq!(name(&contents.children.borrow()[0]), "b");
 }

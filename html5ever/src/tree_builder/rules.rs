@@ -273,6 +273,9 @@ where
                                 shadow_host = self.context_elem.borrow().clone().unwrap();
                             }
 
+                            let adjusted_insertion_location =
+                                self.appropriate_place_for_insertion(None);
+
                             // Step 2. Let template be the result of insert a foreign element for template start tag, with HTML namespace and true.
                             let template =
                                 self.insert_foreign_element(tag.clone(), ns!(html), true);
@@ -283,9 +286,7 @@ where
                                 self.attach_declarative_shadow(&tag, &shadow_host, &template);
                             if !succeeded {
                                 // Step 8.1.1. Insert an element at the adjusted insertion location with template.
-                                // Pop the current template element created in step 2 first.
-                                self.pop();
-                                self.insert_element_for(tag);
+                                self.insert_at(adjusted_insertion_location, AppendNode(template));
                             }
                         } else {
                             self.insert_element_for(tag);
