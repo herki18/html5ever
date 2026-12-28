@@ -862,6 +862,101 @@ fn pops_keep_their_place() {
     assert_eq!(events, expected);
 }
 
+/// Parse `input` and return the text of each operation that inserts text. Scripts do nothing.
+fn inserted_texts(parser: &mut Parser, input: &str) -> Vec<String> {
+    parser.session.append_input(input.into());
+    let drive = parser.session.begin_drive(None);
+    let mut texts = vec![];
+    loop {
+        match parser.session.step(drive) {
+            Step::Request(request) => {
+                if let Operation::Append { child, .. }
+                | Operation::AppendBefore { child, .. }
+                | Operation::Foster { child, .. } = &request.operation
+                {
+                    if let NodeOrText::AppendText(text) = child {
+                        texts.push(text.to_string());
+                    }
+                }
+                perform(&parser.dom, request);
+            },
+            Step::Script(script) => {
+                assert!(parser.session.acknowledge_script(drive, script.id()));
+            },
+            Step::NeedInput => return texts,
+            _ => panic!("unexpected step"),
+        }
+    }
+}
+
+/// The "pending text" of the specification. The expected operations are the mutation records of
+/// html/syntax/parsing/parser-text-node-coalescing-and-mutations.html in web-platform-tests,
+/// and those of Chromium 153.
+#[test]
+fn text_is_one_operation_up_to_the_next_token_of_another_kind() {
+    for (input, expected) in [
+        ("<p>a&amp;b<1c&lt;d</p>", &["a&b<1c<d"][..]),
+        ("<pre>a\r\nb\r\nc</pre>", &["a\nb\nc"]),
+        ("<style>a{}\nb{}\n</style>", &["a{}\nb{}\n"]),
+        ("<title>a\nb&amp;c</title>", &["a\nb&c"]),
+        ("<textarea>\na\n<b>\n</textarea>", &["a\n<b>\n"]),
+        ("<script>a\n<!--\nb</script>", &["a\n<!--\nb"]),
+        // An ignored null character is a character. Ignored tokens of other kinds are not.
+        ("<p>a\0b</p>", &["ab"]),
+        ("<p>a</x-a>b<!doctype html>c</p>", &["a", "b", "c"]),
+        ("<p>a<!--x-->b</p>", &["a", "b"]),
+        (
+            "a<table>b&amp;c<tr>d&lt;e</tr>f</table>",
+            &["a", "b&c", "d<e", "f"],
+        ),
+        // White space and other characters of one token go to different places.
+        ("a<table><colgroup> x</table>", &["a", " ", "x"]),
+        ("<table> \n <tr></table>", &[" \n "]),
+        ("<p><b>a&amp;b<p>c&amp;d", &["a&b", "c&d"]),
+        ("a</body> \n </html> ", &["a", " \n ", " "]),
+        ("<template>a&amp;b&lt;c</template>", &["a&b<c"]),
+        ("<template>a&amp;b<!--x-->c&amp;d", &["a&b", "c&d"]),
+        ("<template><table>a&amp;b<tr></table></template>", &["a&b"]),
+        (
+            "<div><template shadowrootmode=open>a&amp;b<p>c&amp;d</p>e&amp;f</template>",
+            &["a&b", "c&d", "e&f"],
+        ),
+    ] {
+        let mut parser = Parser::document(ParseOpts::default());
+        feed(&mut parser, "<!doctype html><body>");
+        assert_eq!(inserted_texts(&mut parser, input), expected, "{input:?}");
+    }
+}
+
+/// A script or more input finds the text in the tree.
+#[test]
+fn text_is_inserted_at_the_end_of_a_drive() {
+    let mut parser = Parser::document(ParseOpts::default());
+    feed(&mut parser, "<!doctype html><body><div>");
+    assert_eq!(inserted_texts(&mut parser, "a\n&am"), ["a\n"]);
+    assert_eq!(body(&parser), "<div>a\n</div>");
+    assert_eq!(inserted_texts(&mut parser, "p;b"), ["&b"]);
+    write(&mut parser, "c&lt;d");
+    assert_eq!(body(&parser), "<div>a\n&amp;bc&lt;d</div>");
+
+    parser.session.append_input("e<script>".into());
+    let drive = parser.session.begin_drive(None);
+    assert_eq!(advance(&mut parser, drive).0, Event::NeedInput);
+    parser
+        .session
+        .append_input("f\ng</script>h&amp;i&no".into());
+    let drive = parser.session.begin_drive(None);
+    let (event, script) = advance(&mut parser, drive);
+    assert_eq!(event, Event::Script);
+    let script = script.unwrap();
+    assert_eq!(html(&script.0), "f\ng");
+    assert!(parser.session.acknowledge_script(drive, &script));
+    assert_eq!(advance(&mut parser, drive).0, Event::NeedInput);
+    assert!(body(&parser).ends_with("</script>h&amp;i</div>"));
+    finish(&mut parser);
+    assert!(body(&parser).ends_with("</script>h&amp;i&amp;no</div>"));
+}
+
 #[test]
 fn queued_scripts_run_before_the_drive_goes_on() {
     let mut parser = Parser::document(ParseOpts::default());

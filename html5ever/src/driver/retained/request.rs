@@ -11,7 +11,7 @@
 
 use super::nodes::{Node, Nodes};
 use crate::interface::tree_builder::element_flags;
-use crate::interface::{ElementFlags, NodeOrText, QuirksMode};
+use crate::interface::{AppendText, ElementFlags, NodeOrText, QuirksMode};
 use crate::tendril::StrTendril;
 use crate::tree_builder::InsertionPoint;
 use crate::{Attribute, ExpandedName, QualName};
@@ -34,6 +34,10 @@ pub struct CreationContext<Handle> {
 /// An operation on the tree. Unless noted otherwise it does the same as the
 /// [`TreeSink`](crate::interface::TreeSink) method in its description, and
 /// [`Request::complete`] answers it.
+///
+/// Text comes as one operation for all characters that go to one place, up to the next
+/// token of another kind or the end of the drive ("flush pending text" in the
+/// specification).
 pub enum Operation<H> {
     /// `create_element`. Answered by [`Request::complete_node`].
     CreateElement {
@@ -226,6 +230,9 @@ pub(crate) struct Requests<H> {
     /// reported yet. The parser can be in the middle of a rule when it pops an element,
     /// for example before it changes the insertion mode, where no other drive can run.
     popped: RefCell<VecDeque<Node<H>>>,
+    /// The "pending text" of the specification, and where it goes. It is older than
+    /// everything in `popped`.
+    pending_text: RefCell<Option<(InsertionPoint<Node<H>>, StrTendril)>>,
     /// A request that the caller did not take yet.
     pending: RefCell<Option<Request<H>>>,
     nodes: Rc<Nodes<H>>,
@@ -244,6 +251,7 @@ impl<H> Requests<H> {
                 target,
             }),
             popped: Default::default(),
+            pending_text: RefCell::new(None),
             pending: RefCell::new(None),
             nodes,
         }
@@ -256,7 +264,8 @@ impl<H> Requests<H> {
     /// Report the elements that were popped. If another drive runs in the meantime, it
     /// reports the rest of them before its own.
     pub(super) async fn report_popped(&self) {
-        loop {
+        while !self.popped.borrow().is_empty() {
+            self.flush_text().await;
             let Some(node) = self.popped.borrow_mut().pop_front() else {
                 return;
             };
@@ -266,8 +275,32 @@ impl<H> Requests<H> {
         }
     }
 
+    /// Ask for the insertion of the pending text, if there is any.
+    pub(super) async fn flush_text(&self) {
+        let Some((point, text)) = self.pending_text.take() else {
+            return;
+        };
+        let child = AppendText(text);
+        let operation = match point {
+            InsertionPoint::LastChild(parent) => Operation::Append { parent, child },
+            InsertionPoint::BeforeSibling(sibling) => Operation::AppendBefore { sibling, child },
+            InsertionPoint::TableFosterParenting {
+                element,
+                prev_element,
+            } => Operation::Foster {
+                element,
+                previous: prev_element,
+                child,
+            },
+        };
+        let Reply::Done = self.wait_for(operation).await else {
+            unreachable!("answered by Request::complete");
+        };
+    }
+
     async fn request(&self, operation: Operation<H>) -> Reply<H> {
         self.report_popped().await;
+        self.flush_text().await;
         self.wait_for(operation).await
     }
 
@@ -345,6 +378,42 @@ impl<H: Eq> Requests<H> {
         }
     }
 
+    /// Add characters to the pending text, or begin a new one if they go somewhere else.
+    async fn append_text(&self, point: InsertionPoint<Node<H>>, text: StrTendril) {
+        self.report_popped().await;
+        if let Some((pending_point, pending_text)) = &mut *self.pending_text.borrow_mut() {
+            if self.same_point(pending_point, &point) {
+                pending_text.push_tendril(&text);
+                return;
+            }
+        }
+        self.flush_text().await;
+        *self.pending_text.borrow_mut() = Some((point, text));
+    }
+
+    fn same_point(&self, x: &InsertionPoint<Node<H>>, y: &InsertionPoint<Node<H>>) -> bool {
+        match (x, y) {
+            (InsertionPoint::LastChild(x), InsertionPoint::LastChild(y))
+            | (InsertionPoint::BeforeSibling(x), InsertionPoint::BeforeSibling(y)) => {
+                self.same_node(x, y)
+            },
+            (
+                InsertionPoint::TableFosterParenting {
+                    element,
+                    prev_element,
+                },
+                InsertionPoint::TableFosterParenting {
+                    element: other_element,
+                    prev_element: other_prev_element,
+                },
+            ) => {
+                self.same_node(element, other_element)
+                    && self.same_node(prev_element, other_prev_element)
+            },
+            _ => false,
+        }
+    }
+
     // Methods that do not wait.
 
     pub(crate) fn get_document(&self) -> Node<H> {
@@ -406,11 +475,14 @@ impl<H: Eq> Requests<H> {
     }
 
     pub(crate) async fn append(&self, parent: &Node<H>, child: NodeOrText<Node<H>>) {
-        self.perform(Operation::Append {
-            parent: self.insertion_parent(parent),
-            child,
-        })
-        .await
+        let parent = self.insertion_parent(parent);
+        match child {
+            AppendText(text) => {
+                self.append_text(InsertionPoint::LastChild(parent), text)
+                    .await
+            },
+            child => self.perform(Operation::Append { parent, child }).await,
+        }
     }
 
     pub(crate) async fn append_before_sibling(
@@ -418,11 +490,17 @@ impl<H: Eq> Requests<H> {
         sibling: &Node<H>,
         child: NodeOrText<Node<H>>,
     ) {
-        self.perform(Operation::AppendBefore {
-            sibling: sibling.clone(),
-            child,
-        })
-        .await
+        let sibling = sibling.clone();
+        match child {
+            AppendText(text) => {
+                self.append_text(InsertionPoint::BeforeSibling(sibling), text)
+                    .await
+            },
+            child => {
+                self.perform(Operation::AppendBefore { sibling, child })
+                    .await
+            },
+        }
     }
 
     pub(crate) async fn append_based_on_parent_node(
@@ -431,12 +509,25 @@ impl<H: Eq> Requests<H> {
         prev_element: &Node<H>,
         child: NodeOrText<Node<H>>,
     ) {
-        self.perform(Operation::Foster {
-            element: element.clone(),
-            previous: self.insertion_parent(prev_element),
-            child,
-        })
-        .await
+        let element = element.clone();
+        let previous = self.insertion_parent(prev_element);
+        match child {
+            AppendText(text) => {
+                let point = InsertionPoint::TableFosterParenting {
+                    element,
+                    prev_element: previous,
+                };
+                self.append_text(point, text).await
+            },
+            child => {
+                self.perform(Operation::Foster {
+                    element,
+                    previous,
+                    child,
+                })
+                .await
+            },
+        }
     }
 
     pub(crate) async fn append_doctype_to_document(
@@ -459,8 +550,14 @@ impl<H: Eq> Requests<H> {
     }
 
     pub(crate) async fn get_template_contents(&self, template: &Node<H>) -> Node<H> {
-        self.request_node(Operation::TemplateContents(template.clone()))
-            .await
+        // This is asked for each piece of text in a template. The answer does not depend on
+        // the pending text, so the text waits for its next piece.
+        self.report_popped().await;
+        let operation = Operation::TemplateContents(template.clone());
+        let Reply::Node(contents) = self.wait_for(operation).await else {
+            unreachable!("answered by Request::complete_node");
+        };
+        contents
     }
 
     pub(crate) async fn set_quirks_mode(&self, mode: QuirksMode) {

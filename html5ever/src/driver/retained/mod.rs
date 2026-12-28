@@ -64,7 +64,8 @@ use crate::interface::tree_builder::element_flags;
 use crate::interface::Tracer;
 use crate::tendril::StrTendril;
 use crate::tokenizer::{
-    BufferQueue, ParseError, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+    BufferQueue, CharacterTokens, NullCharacterToken, ParseError, Token, TokenSink,
+    TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 use crate::tree_builder::TreeBuilder;
 use crate::{local_name, ns, Attribute, ParseOpts, QualName, TokenizerResult};
@@ -134,16 +135,17 @@ impl<H: Clone + Eq + Hash> Core<H> {
         if !self.fragment_initialized.replace(true) {
             self.tokenizer.sink.tree_builder.initialize_fragment().await;
         }
-        let result = self.run().await;
-        if !matches!(result, TokenizerResult::Done)
-            || limit.is_some()
-            || !self.eof_requested.get()
-            || self.ending.replace(true)
+        let mut result = self.run().await;
+        if matches!(result, TokenizerResult::Done)
+            && limit.is_none()
+            && self.eof_requested.get()
+            && !self.ending.replace(true)
         {
-            return result;
+            result = self.finish().await;
+            self.ending.set(false);
         }
-        let result = self.finish().await;
-        self.ending.set(false);
+        // Whoever comes next, a script or more input, finds the text in the tree.
+        self.tokenizer.sink.tree_builder.sink.flush_text().await;
         result
     }
 
@@ -192,7 +194,7 @@ impl<H: Clone + Eq + Hash> Core<H> {
         let queue = &self.tokenizer.sink;
         while queue.tokens.borrow().len() > first {
             let (token, line_number) = queue.tokens.borrow_mut().remove(first);
-            let answer = queue.tree_builder.process_token(token, line_number).await;
+            let answer = self.process_token(token, line_number).await;
             // Only a tag is answered with something else than `Continue`, and a tag
             // is the last token of its step.
             let interruption = self.tokenizer.resume_after_token(answer);
@@ -203,6 +205,16 @@ impl<H: Clone + Eq + Hash> Core<H> {
             }
         }
         None
+    }
+
+    /// Pass one token to the tree builder. Characters are collected as pending text. Any
+    /// other token inserts that text first, even if the tree builder then ignores the token.
+    async fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<Node<H>> {
+        let tree_builder = &self.tokenizer.sink.tree_builder;
+        if !matches!(token, CharacterTokens(_) | NullCharacterToken) {
+            tree_builder.sink.flush_text().await;
+        }
+        tree_builder.process_token(token, line_number).await
     }
 
     /// Parse the end of the input.
@@ -226,7 +238,7 @@ impl<H: Clone + Eq + Hash> Core<H> {
             }
         }
         let (token, line_number) = queue.tokens.borrow_mut().remove(first);
-        let answer = queue.tree_builder.process_token(token, line_number).await;
+        let answer = self.process_token(token, line_number).await;
         debug_assert!(matches!(answer, TokenSinkResult::Continue));
         self.ended.set(true);
         queue.tree_builder.end();
